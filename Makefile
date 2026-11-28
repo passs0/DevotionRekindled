@@ -5,7 +5,7 @@ FRAMEWORKS = -framework Foundation -framework GameController -framework CoreFoun
 SHIM_TARGET = libds4_shim.dylib
 SHIM_SRC = ds4_shim.c
 
-APP_BUNDLE = DevotionRekindled.app
+APP_BUNDLE = Devotion Rekindled.app
 LAUNCHER_SRC = launcher.c
 LAUNCHER_BIN = $(APP_BUNDLE)/Contents/MacOS/DevotionRekindled
 

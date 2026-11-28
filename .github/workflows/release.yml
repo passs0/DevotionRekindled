@@ -72,7 +72,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: "*.dmg"
-          name: "DevotionRekindled v${{ steps.get_version.outputs.version }}"
+          name: "Devotion Rekindled v${{ steps.get_version.outputs.version }}"
           draft: false
           prerelease: false
           generate_release_notes: true

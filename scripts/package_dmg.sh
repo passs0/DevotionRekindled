@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$SCRIPT_DIR"
 
-APP_NAME="DevotionRekindled"
+APP_NAME="Devotion Rekindled"
 VERSION="1.1.5"
 DMG_NAME="DevotionRekindled-v${VERSION}.dmg"
 STAGING_DIR="/tmp/devotion_dmg_staging"
