@@ -19,9 +19,9 @@
 ## What it does
 
 - **Wireless DualSense support:** Play *Devotion* over Bluetooth with a PS5 DualSense controller — all buttons, triggers, D-pad, and right-stick camera movement work out of the box.
-- **120Hz & smart Retina scaling:** Scales oversized Retina render buffers to `1920` wide (keeping your native aspect ratio) and unlocks 120 FPS without 30 FPS VSync drops.
+- **120Hz, Retina scaling & MetalFX:** Scales oversized Retina render buffers to `1920` wide (keeping your native aspect ratio), upscales back to native Retina resolution with **MetalFX Spatial Upscaling** (macOS 13.0+), and unlocks 120 FPS without 30 FPS VSync drops.
 - **Zero game-file changes:** Launches `/Applications/Devotion.app` with a runtime shim so your original game bundle stays untouched.
-- **Optional overrides:** Set `DS4_TARGET_FPS` (default `120`) or `DS4_MAX_WIDTH` (default `1920`, or `0` for native Retina) if you want custom limits.
+- **Optional overrides:** Set `DS4_TARGET_FPS` (default `120`), `DS4_MAX_WIDTH` (default `1920`, or `0` for native Retina), or `DS4_METALFX=0` to disable MetalFX upscaling.
 
 ## Install
 

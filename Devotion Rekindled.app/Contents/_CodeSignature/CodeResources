@@ -15,10 +15,10 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			sP2apKWj0V+ss8XZ2gUpSqvBX04=
+			SlgK9KVHJH8AuIyeAEgZwiDBwe4=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"b0fd9aa4a5a3d15facb3c5d9da05294aabc15f4e" or cdhash H"3e2b13d81114dcb8151606ac7bb3abd921b7993f"</string>
+			<string>cdhash H"4a580af4a547247f00b88c9e004819c220c1c1ee" or cdhash H"ce01fd75184c2c9e5eda1892ddc99225b1536494"</string>
 		</dict>
 		<key>Resources/AppIcon.icns</key>
 		<dict>

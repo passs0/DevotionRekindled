@@ -11,6 +11,9 @@
 #import <mach/mach_time.h>
 #import <Foundation/Foundation.h>
 #import <GameController/GameController.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <objc/runtime.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <IOKit/hid/IOHIDManager.h>
@@ -1473,6 +1476,554 @@ IOHIDValueRef my_IOHIDQueueCopyNextValueWithTimeout(IOHIDQueueRef queue, CFTimeI
     return IOHIDQueueCopyNextValueWithTimeout(queue, timeout);
 }
 
+/* ==========================================================
+ * MetalFX Spatial Upscaling (CAMetalLayer + MTLCommandBuffer)
+ * ==========================================================
+ */
+static const char kDS4MetalFXStateKey = 0;
+
+static bool is_metalfx_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("DS4_METALFX");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached == 1;
+}
+
+@interface DS4MetalFXLayerState : NSObject {
+@public
+    BOOL hasRequestedSize;
+    CGSize requestedSize;
+    BOOL scalerSupported;
+    BOOL scalerChecked;
+    id<MTLDevice> device;
+    NSUInteger inputWidth;
+    NSUInteger inputHeight;
+    NSUInteger outputWidth;
+    NSUInteger outputHeight;
+    MTLPixelFormat pixelFormat;
+    id<MTLFXSpatialScaler> scaler API_AVAILABLE(macos(13.0));
+    id<MTLTexture> inputTextures[3];
+    id<MTLTexture> intermediateOutputTexture;
+    BOOL needsBlitToRealDrawable;
+    NSUInteger ringIndex;
+}
+- (void)invalidateResources;
+@end
+
+@implementation DS4MetalFXLayerState
+- (void)invalidateResources {
+    if (@available(macOS 13.0, *)) {
+        if (scaler) {
+            [scaler release];
+            scaler = nil;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        if (inputTextures[i]) {
+            [inputTextures[i] release];
+            inputTextures[i] = nil;
+        }
+    }
+    if (intermediateOutputTexture) {
+        [intermediateOutputTexture release];
+        intermediateOutputTexture = nil;
+    }
+    inputWidth = 0;
+    inputHeight = 0;
+    outputWidth = 0;
+    outputHeight = 0;
+    pixelFormat = MTLPixelFormatInvalid;
+    needsBlitToRealDrawable = NO;
+    ringIndex = 0;
+}
+
+- (void)dealloc {
+    [self invalidateResources];
+    [super dealloc];
+}
+@end
+
+@interface DS4ProxyDrawable : NSObject <CAMetalDrawable> {
+@public
+    id<CAMetalDrawable> _realDrawable;
+    id<MTLTexture> _inputTexture;
+    id<MTLFXSpatialScaler> _scaler API_AVAILABLE(macos(13.0));
+    id<MTLTexture> _intermediateOutputTexture;
+    NSUInteger _inputWidth;
+    NSUInteger _inputHeight;
+    BOOL _needsBlitToRealDrawable;
+}
+@end
+
+@implementation DS4ProxyDrawable
+- (id<MTLTexture>)texture {
+    return _inputTexture;
+}
+
+- (CAMetalLayer *)layer {
+    return [_realDrawable layer];
+}
+
+- (NSUInteger)drawableID {
+    if ([_realDrawable respondsToSelector:@selector(drawableID)]) {
+        return [_realDrawable drawableID];
+    }
+    return 0;
+}
+
+- (CFTimeInterval)presentedTime {
+    if ([_realDrawable respondsToSelector:@selector(presentedTime)]) {
+        return [_realDrawable presentedTime];
+    }
+    return 0.0;
+}
+
+- (void)present {
+    [_realDrawable present];
+}
+
+- (void)presentAtTime:(CFTimeInterval)presentationTime {
+    [_realDrawable presentAtTime:presentationTime];
+}
+
+- (void)presentAfterMinimumDuration:(CFTimeInterval)duration {
+    if ([_realDrawable respondsToSelector:@selector(presentAfterMinimumDuration:)]) {
+        [_realDrawable presentAfterMinimumDuration:duration];
+    } else {
+        [_realDrawable present];
+    }
+}
+
+- (void)addPresentedHandler:(MTLDrawablePresentedHandler)block {
+    if ([_realDrawable respondsToSelector:@selector(addPresentedHandler:)]) {
+        [_realDrawable addPresentedHandler:block];
+    }
+}
+
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    return _realDrawable;
+}
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    return [super respondsToSelector:aSelector] || [_realDrawable respondsToSelector:aSelector];
+}
+
+- (void)dealloc {
+    [_realDrawable release];
+    [_inputTexture release];
+    if (@available(macOS 13.0, *)) {
+        [_scaler release];
+    }
+    [_intermediateOutputTexture release];
+    [super dealloc];
+}
+@end
+
+static DS4MetalFXLayerState *get_layer_state(CAMetalLayer *layer) {
+    DS4MetalFXLayerState *state = objc_getAssociatedObject(layer, &kDS4MetalFXStateKey);
+    if (!state) {
+        state = [[DS4MetalFXLayerState alloc] init];
+        objc_setAssociatedObject(layer, &kDS4MetalFXStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [state release];
+    }
+    return state;
+}
+
+static CGSize compute_native_layer_size(CAMetalLayer *layer) {
+    CGRect bounds = [layer bounds];
+    CGFloat scale = [layer contentsScale];
+    if (scale <= 0.0) scale = 1.0;
+    CGFloat w = floor(bounds.size.width * scale + 0.5);
+    CGFloat h = floor(bounds.size.height * scale + 0.5);
+    return CGSizeMake(w, h);
+}
+
+/* Original CAMetalLayer IMPs */
+static void (*orig_CAMetalLayer_setDrawableSize)(id, SEL, CGSize) = NULL;
+static CGSize (*orig_CAMetalLayer_drawableSize)(id, SEL) = NULL;
+static id<CAMetalDrawable> (*orig_CAMetalLayer_nextDrawable)(id, SEL) = NULL;
+
+/* Per-class MTLCommandBuffer swizzle table */
+#define MAX_CMDBUF_CLASSES 8
+typedef struct {
+    Class cls;
+    void (*orig_present)(id, SEL, id<MTLDrawable>);
+    void (*orig_presentAtTime)(id, SEL, id<MTLDrawable>, CFTimeInterval);
+    void (*orig_presentAfterMin)(id, SEL, id<MTLDrawable>, CFTimeInterval);
+} CmdBufClassEntry;
+
+static CmdBufClassEntry g_cmdbuf_classes[MAX_CMDBUF_CLASSES];
+static int g_num_cmdbuf_classes = 0;
+static pthread_mutex_t g_cmdbuf_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static CmdBufClassEntry *find_cmdbuf_entry(Class cls) {
+    for (int i = 0; i < g_num_cmdbuf_classes; i++) {
+        if (g_cmdbuf_classes[i].cls == cls) {
+            return &g_cmdbuf_classes[i];
+        }
+    }
+    return NULL;
+}
+
+static id<MTLDrawable> encode_metalfx_if_proxy(id<MTLCommandBuffer> cmdBuf, id<MTLDrawable> drawable) {
+    if (!drawable || ![drawable isKindOfClass:[DS4ProxyDrawable class]]) {
+        return drawable;
+    }
+    DS4ProxyDrawable *proxy = (DS4ProxyDrawable *)drawable;
+    id<CAMetalDrawable> realDrawable = proxy->_realDrawable;
+    if (@available(macOS 13.0, *)) {
+        id<MTLFXSpatialScaler> scaler = proxy->_scaler;
+        id<MTLTexture> realTex = [realDrawable texture];
+        if (scaler && proxy->_inputTexture && realTex) {
+            scaler.colorTexture = proxy->_inputTexture;
+            scaler.inputContentWidth = proxy->_inputWidth;
+            scaler.inputContentHeight = proxy->_inputHeight;
+            id<MTLTexture> outTex = proxy->_needsBlitToRealDrawable ? proxy->_intermediateOutputTexture : realTex;
+            scaler.outputTexture = outTex;
+            [scaler encodeToCommandBuffer:cmdBuf];
+
+            if (proxy->_needsBlitToRealDrawable && outTex) {
+                id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
+                if (blit) {
+                    [blit copyFromTexture:outTex
+                              sourceSlice:0
+                              sourceLevel:0
+                             sourceOrigin:MTLOriginMake(0, 0, 0)
+                               sourceSize:MTLSizeMake([outTex width], [outTex height], 1)
+                                toTexture:realTex
+                         destinationSlice:0
+                         destinationLevel:0
+                        destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    [blit endEncoding];
+                }
+            }
+        }
+    }
+    return realDrawable;
+}
+
+static void my_MTLCommandBuffer_presentDrawable(id self, SEL _cmd, id<MTLDrawable> drawable) {
+    id<MTLDrawable> target = encode_metalfx_if_proxy((id<MTLCommandBuffer>)self, drawable);
+    pthread_mutex_lock(&g_cmdbuf_mutex);
+    CmdBufClassEntry *entry = find_cmdbuf_entry(object_getClass(self));
+    void (*orig_fn)(id, SEL, id<MTLDrawable>) = entry ? entry->orig_present : NULL;
+    pthread_mutex_unlock(&g_cmdbuf_mutex);
+    if (orig_fn) orig_fn(self, _cmd, target);
+}
+
+static void my_MTLCommandBuffer_presentDrawableAtTime(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval time) {
+    id<MTLDrawable> target = encode_metalfx_if_proxy((id<MTLCommandBuffer>)self, drawable);
+    pthread_mutex_lock(&g_cmdbuf_mutex);
+    CmdBufClassEntry *entry = find_cmdbuf_entry(object_getClass(self));
+    void (*orig_fn)(id, SEL, id<MTLDrawable>, CFTimeInterval) = entry ? entry->orig_presentAtTime : NULL;
+    pthread_mutex_unlock(&g_cmdbuf_mutex);
+    if (orig_fn) orig_fn(self, _cmd, target, time);
+}
+
+static void my_MTLCommandBuffer_presentDrawableAfterMin(id self, SEL _cmd, id<MTLDrawable> drawable, CFTimeInterval duration) {
+    id<MTLDrawable> target = encode_metalfx_if_proxy((id<MTLCommandBuffer>)self, drawable);
+    pthread_mutex_lock(&g_cmdbuf_mutex);
+    CmdBufClassEntry *entry = find_cmdbuf_entry(object_getClass(self));
+    void (*orig_fn)(id, SEL, id<MTLDrawable>, CFTimeInterval) = entry ? entry->orig_presentAfterMin : NULL;
+    pthread_mutex_unlock(&g_cmdbuf_mutex);
+    if (orig_fn) orig_fn(self, _cmd, target, duration);
+}
+
+static void swizzle_cmdbuf_class(Class cls) {
+    if (!cls) return;
+    pthread_mutex_lock(&g_cmdbuf_mutex);
+    if (find_cmdbuf_entry(cls) || g_num_cmdbuf_classes >= MAX_CMDBUF_CLASSES) {
+        pthread_mutex_unlock(&g_cmdbuf_mutex);
+        return;
+    }
+    CmdBufClassEntry *entry = &g_cmdbuf_classes[g_num_cmdbuf_classes++];
+    entry->cls = cls;
+
+    Method m1 = class_getInstanceMethod(cls, @selector(presentDrawable:));
+    if (m1) {
+        entry->orig_present = (void (*)(id, SEL, id<MTLDrawable>))method_getImplementation(m1);
+        method_setImplementation(m1, (IMP)my_MTLCommandBuffer_presentDrawable);
+    }
+    Method m2 = class_getInstanceMethod(cls, @selector(presentDrawable:atTime:));
+    if (m2) {
+        entry->orig_presentAtTime = (void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))method_getImplementation(m2);
+        method_setImplementation(m2, (IMP)my_MTLCommandBuffer_presentDrawableAtTime);
+    }
+    Method m3 = class_getInstanceMethod(cls, @selector(presentDrawable:afterMinimumDuration:));
+    if (m3) {
+        entry->orig_presentAfterMin = (void (*)(id, SEL, id<MTLDrawable>, CFTimeInterval))method_getImplementation(m3);
+        method_setImplementation(m3, (IMP)my_MTLCommandBuffer_presentDrawableAfterMin);
+    }
+    pthread_mutex_unlock(&g_cmdbuf_mutex);
+    log_msg("[ds4_shim] MetalFX: Swizzled MTLCommandBuffer class %s\n", class_getName(cls));
+}
+
+static void ensure_command_buffer_swizzled(id<MTLDevice> device) {
+    static id<MTLDevice> s_last_device = nil;
+    if (!device || device == s_last_device) return;
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [device newCommandQueue];
+        if (q) {
+            id<MTLCommandBuffer> cb1 = [q commandBuffer];
+            if (cb1) swizzle_cmdbuf_class(object_getClass(cb1));
+            id<MTLCommandBuffer> cb2 = [q commandBufferWithUnretainedReferences];
+            if (cb2) swizzle_cmdbuf_class(object_getClass(cb2));
+            [q release];
+        }
+        s_last_device = device;
+    }
+}
+
+static void my_CAMetalLayer_setDrawableSize(CAMetalLayer *self, SEL _cmd, CGSize size) {
+    if (!orig_CAMetalLayer_setDrawableSize) return;
+    if (size.width <= 0.0 || size.height <= 0.0) {
+        orig_CAMetalLayer_setDrawableSize(self, _cmd, size);
+        return;
+    }
+
+    DS4MetalFXLayerState *state = get_layer_state(self);
+    state->requestedSize = size;
+    state->hasRequestedSize = YES;
+
+    CGSize nativeSize = compute_native_layer_size(self);
+    NSUInteger reqW = (NSUInteger)llround(size.width);
+    NSUInteger reqH = (NSUInteger)llround(size.height);
+    NSUInteger natW = (NSUInteger)llround(nativeSize.width);
+    NSUInteger natH = (NSUInteger)llround(nativeSize.height);
+
+    if (natW > reqW && natH > reqH) {
+        orig_CAMetalLayer_setDrawableSize(self, _cmd, nativeSize);
+    } else {
+        orig_CAMetalLayer_setDrawableSize(self, _cmd, size);
+    }
+}
+
+static CGSize my_CAMetalLayer_drawableSize(CAMetalLayer *self, SEL _cmd) {
+    DS4MetalFXLayerState *state = objc_getAssociatedObject(self, &kDS4MetalFXStateKey);
+    if (state && state->hasRequestedSize && state->scaler != nil) {
+        return state->requestedSize;
+    }
+    return orig_CAMetalLayer_drawableSize ? orig_CAMetalLayer_drawableSize(self, _cmd) : CGSizeMake(0.0, 0.0);
+}
+
+static id<CAMetalDrawable> my_CAMetalLayer_nextDrawable(CAMetalLayer *self, SEL _cmd) {
+    if (!orig_CAMetalLayer_nextDrawable) return nil;
+
+    id<MTLDevice> dev = [self device];
+    if (!dev) {
+        return orig_CAMetalLayer_nextDrawable(self, _cmd);
+    }
+
+    ensure_command_buffer_swizzled(dev);
+
+    DS4MetalFXLayerState *state = get_layer_state(self);
+    CGSize nativeSize = compute_native_layer_size(self);
+    NSUInteger natW = (NSUInteger)llround(nativeSize.width);
+    NSUInteger natH = (NSUInteger)llround(nativeSize.height);
+
+    CGSize reqSize = state->hasRequestedSize
+        ? state->requestedSize
+        : (orig_CAMetalLayer_drawableSize ? orig_CAMetalLayer_drawableSize(self, @selector(drawableSize)) : CGSizeMake(0.0, 0.0));
+    NSUInteger reqW = (NSUInteger)llround(reqSize.width);
+    NSUInteger reqH = (NSUInteger)llround(reqSize.height);
+
+    if (reqW == 0 || reqH == 0 || natW <= reqW || natH <= reqH) {
+        if (state->hasRequestedSize && orig_CAMetalLayer_setDrawableSize && orig_CAMetalLayer_drawableSize) {
+            CGSize cur = orig_CAMetalLayer_drawableSize(self, @selector(drawableSize));
+            if ((NSUInteger)llround(cur.width) != reqW || (NSUInteger)llround(cur.height) != reqH) {
+                orig_CAMetalLayer_setDrawableSize(self, @selector(setDrawableSize:), reqSize);
+            }
+        }
+        if (state->scaler) {
+            [state invalidateResources];
+        }
+        return orig_CAMetalLayer_nextDrawable(self, _cmd);
+    }
+
+    if (orig_CAMetalLayer_setDrawableSize && orig_CAMetalLayer_drawableSize) {
+        CGSize cur = orig_CAMetalLayer_drawableSize(self, @selector(drawableSize));
+        if ((NSUInteger)llround(cur.width) != natW || (NSUInteger)llround(cur.height) != natH) {
+            orig_CAMetalLayer_setDrawableSize(self, @selector(setDrawableSize:), nativeSize);
+        }
+    }
+
+    if ([self framebufferOnly]) {
+        [self setFramebufferOnly:NO];
+    }
+
+    id<CAMetalDrawable> realDrawable = orig_CAMetalLayer_nextDrawable(self, _cmd);
+    if (!realDrawable) return nil;
+
+    id<MTLTexture> realTex = [realDrawable texture];
+    if (!realTex) return realDrawable;
+
+    NSUInteger outW = [realTex width];
+    NSUInteger outH = [realTex height];
+    MTLPixelFormat fmt = [realTex pixelFormat];
+
+    if (outW <= reqW || outH <= reqH) {
+        return realDrawable;
+    }
+
+    if (@available(macOS 13.0, *)) {
+        if (!state->scalerChecked || state->device != dev) {
+            state->scalerChecked = YES;
+            state->scalerSupported = [MTLFXSpatialScalerDescriptor supportsDevice:dev];
+            if (!state->scalerSupported) {
+                log_msg("[ds4_shim] MetalFX: Device '%s' does not support MTLFXSpatialScaler\n",
+                        [[dev name] UTF8String]);
+            }
+        }
+        if (!state->scalerSupported) {
+            return realDrawable;
+        }
+
+        BOOL needsRebuild = (!state->scaler ||
+                             state->device != dev ||
+                             state->inputWidth != reqW ||
+                             state->inputHeight != reqH ||
+                             state->outputWidth != outW ||
+                             state->outputHeight != outH ||
+                             state->pixelFormat != fmt);
+
+        if (needsRebuild) {
+            [state invalidateResources];
+
+            MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
+            desc.colorTextureFormat = fmt;
+            desc.outputTextureFormat = fmt;
+            desc.inputWidth = reqW;
+            desc.inputHeight = reqH;
+            desc.outputWidth = outW;
+            desc.outputHeight = outH;
+            desc.colorProcessingMode = (fmt == MTLPixelFormatRGBA16Float)
+                ? MTLFXSpatialScalerColorProcessingModeHDR
+                : MTLFXSpatialScalerColorProcessingModePerceptual;
+
+            id<MTLFXSpatialScaler> newScaler = [desc newSpatialScalerWithDevice:dev];
+            [desc release];
+
+            if (!newScaler) {
+                log_msg("[ds4_shim] MetalFX: Failed to create MTLFXSpatialScaler (%lux%lu -> %lux%lu, fmt=%lu)\n",
+                        (unsigned long)reqW, (unsigned long)reqH,
+                        (unsigned long)outW, (unsigned long)outH, (unsigned long)fmt);
+                return realDrawable;
+            }
+
+            MTLTextureDescriptor *inDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                              width:reqW
+                                                                                             height:reqH
+                                                                                          mipmapped:NO];
+            inDesc.storageMode = MTLStorageModePrivate;
+            inDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | [newScaler colorTextureUsage];
+
+            BOOL allocOk = YES;
+            for (int i = 0; i < 3; i++) {
+                state->inputTextures[i] = [dev newTextureWithDescriptor:inDesc];
+                if (!state->inputTextures[i]) {
+                    allocOk = NO;
+                    break;
+                }
+            }
+
+            MTLTextureUsage reqOutUsage = [newScaler outputTextureUsage];
+            BOOL canWriteDirect = (([realTex usage] & reqOutUsage) == reqOutUsage) &&
+                                  ([realTex storageMode] == MTLStorageModePrivate);
+
+            if (allocOk && !canWriteDirect) {
+                MTLTextureDescriptor *outDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                                   width:outW
+                                                                                                  height:outH
+                                                                                               mipmapped:NO];
+                outDesc.storageMode = MTLStorageModePrivate;
+                outDesc.usage = reqOutUsage | MTLTextureUsageShaderRead;
+                state->intermediateOutputTexture = [dev newTextureWithDescriptor:outDesc];
+                if (!state->intermediateOutputTexture) {
+                    allocOk = NO;
+                } else {
+                    state->needsBlitToRealDrawable = YES;
+                }
+            } else {
+                state->needsBlitToRealDrawable = NO;
+            }
+
+            if (!allocOk) {
+                [newScaler release];
+                [state invalidateResources];
+                return realDrawable;
+            }
+
+            state->scaler = newScaler;
+            state->device = dev;
+            state->inputWidth = reqW;
+            state->inputHeight = reqH;
+            state->outputWidth = outW;
+            state->outputHeight = outH;
+            state->pixelFormat = fmt;
+
+            log_msg("[ds4_shim] MetalFX Spatial Scaler active: %lux%lu -> %lux%lu (fmt=%lu, direct=%s)\n",
+                    (unsigned long)reqW, (unsigned long)reqH,
+                    (unsigned long)outW, (unsigned long)outH,
+                    (unsigned long)fmt,
+                    state->needsBlitToRealDrawable ? "no (blit)" : "yes");
+        }
+
+        id<MTLTexture> inTex = state->inputTextures[state->ringIndex];
+        state->ringIndex = (state->ringIndex + 1) % 3;
+
+        DS4ProxyDrawable *proxy = [[DS4ProxyDrawable alloc] init];
+        proxy->_realDrawable = [realDrawable retain];
+        proxy->_inputTexture = [inTex retain];
+        proxy->_scaler = [state->scaler retain];
+        proxy->_intermediateOutputTexture = [state->intermediateOutputTexture retain];
+        proxy->_inputWidth = reqW;
+        proxy->_inputHeight = reqH;
+        proxy->_needsBlitToRealDrawable = state->needsBlitToRealDrawable;
+        return [proxy autorelease];
+    }
+
+    return realDrawable;
+}
+
+static void install_metalfx_swizzles(void) {
+    if (!is_metalfx_enabled()) {
+        log_msg("[ds4_shim] MetalFX: Disabled via DS4_METALFX=0\n");
+        return;
+    }
+    if (@available(macOS 13.0, *)) {
+        if (!NSClassFromString(@"MTLFXSpatialScalerDescriptor")) {
+            log_msg("[ds4_shim] MetalFX: MTLFXSpatialScalerDescriptor unavailable\n");
+            return;
+        }
+        Class cls = [CAMetalLayer class];
+        if (!cls) return;
+
+        Method m_sds = class_getInstanceMethod(cls, @selector(setDrawableSize:));
+        if (m_sds) {
+            orig_CAMetalLayer_setDrawableSize = (void (*)(id, SEL, CGSize))method_getImplementation(m_sds);
+            method_setImplementation(m_sds, (IMP)my_CAMetalLayer_setDrawableSize);
+        }
+
+        Method m_ds = class_getInstanceMethod(cls, @selector(drawableSize));
+        if (m_ds) {
+            orig_CAMetalLayer_drawableSize = (CGSize (*)(id, SEL))method_getImplementation(m_ds);
+            method_setImplementation(m_ds, (IMP)my_CAMetalLayer_drawableSize);
+        }
+
+        Method m_nd = class_getInstanceMethod(cls, @selector(nextDrawable));
+        if (m_nd) {
+            orig_CAMetalLayer_nextDrawable = (id<CAMetalDrawable> (*)(id, SEL))method_getImplementation(m_nd);
+            method_setImplementation(m_nd, (IMP)my_CAMetalLayer_nextDrawable);
+        }
+
+        log_msg("[ds4_shim] MetalFX: Installed CAMetalLayer hooks\n");
+    } else {
+        log_msg("[ds4_shim] MetalFX: Requires macOS 13.0+, skipping\n");
+    }
+}
+
 __attribute__((constructor)) static void shim_init(void) {
     FILE *fp = fopen(get_log_path(), "w");
     if (fp) fclose(fp);
@@ -1481,6 +2032,7 @@ __attribute__((constructor)) static void shim_init(void) {
     log_msg("  [ds4_shim] Initializing DualSense -> DualShock 4 Bridge...\n");
     log_msg("  Process PID: %d\n", getpid());
     install_gc_swizzles();
+    install_metalfx_swizzles();
     init_spoof_constants();
 
     pthread_t disc_th;

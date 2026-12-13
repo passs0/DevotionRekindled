@@ -1,7 +1,7 @@
 CC = clang
 ARCH = -arch x86_64 -arch arm64
-SHIM_CFLAGS = $(ARCH) -dynamiclib -O2 -Wall -Wextra -x objective-c
-FRAMEWORKS = -framework Foundation -framework GameController -framework CoreFoundation -framework IOKit
+SHIM_CFLAGS = $(ARCH) -mmacosx-version-min=11.0 -dynamiclib -O2 -Wall -Wextra -x objective-c
+FRAMEWORKS = -framework Foundation -framework GameController -framework CoreFoundation -framework IOKit -framework QuartzCore -framework Metal -weak_framework MetalFX
 SHIM_TARGET = libds4_shim.dylib
 SHIM_SRC = ds4_shim.c
 
@@ -17,7 +17,7 @@ $(SHIM_TARGET): $(SHIM_SRC)
 
 app: $(SHIM_TARGET) $(LAUNCHER_SRC)
 	mkdir -p "$(APP_BUNDLE)/Contents/MacOS" "$(APP_BUNDLE)/Contents/Resources"
-	$(CC) $(ARCH) -O2 -Wall -Wextra $(LAUNCHER_SRC) -o "$(LAUNCHER_BIN)"
+	$(CC) $(ARCH) -mmacosx-version-min=11.0 -O2 -Wall -Wextra $(LAUNCHER_SRC) -o "$(LAUNCHER_BIN)"
 	cp -p $(SHIM_TARGET) "$(APP_BUNDLE)/Contents/MacOS/$(SHIM_TARGET)"
 	if [ -d "assets/DevotionRekindled.icon" ] && xcrun actool --version >/dev/null 2>&1; then \
 		echo "Compiling dynamic Assets.car..."; \
