@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$SCRIPT_DIR"
 
 APP_NAME="Devotion Rekindled"
-VERSION="1.2.0"
+VERSION="1.2.1"
 DMG_NAME="DevotionRekindled-v${VERSION}.dmg"
 STAGING_DIR="/tmp/devotion_dmg_staging"
 RW_DMG="/tmp/devotion_rw.dmg"
