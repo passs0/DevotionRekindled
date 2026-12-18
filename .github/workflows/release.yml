@@ -40,7 +40,8 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/v}"
           else
-            VERSION="1.2.0-${GITHUB_SHA::7}"
+            BASE_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "Devotion Rekindled.app/Contents/Info.plist" 2>/dev/null || echo "1.2.1")
+            VERSION="${BASE_VER}-${GITHUB_SHA::7}"
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
@@ -55,7 +56,7 @@ jobs:
           ./scripts/package_dmg.sh
 
       - name: Upload DMG Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: DevotionRekindled-${{ steps.get_version.outputs.version }}-macOS
           path: "*.dmg"
